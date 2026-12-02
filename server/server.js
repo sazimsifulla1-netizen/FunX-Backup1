@@ -18,6 +18,7 @@ if (require.main === module && ADMIN_SECRET.length < 20) {
 fs.mkdirSync(DATA_DIR,{recursive:true,mode:0o700});
 let db = {users:[],messages:[],sessions:[],bot:{token:'',chatId:''},botStatus:{},locations:{},statuses:[],referrals:[],walletLedger:[],withdrawals:[]};
 if (fs.existsSync(DB_FILE)) db = {...db,...JSON.parse(fs.readFileSync(DB_FILE,'utf8'))};
+if(!Array.isArray(db.calls))db.calls=[];
 for(const key of ['referrals','walletLedger','withdrawals']) if(!Array.isArray(db[key]))db[key]=[];
 if(!db.botStatus||typeof db.botStatus!=='object'||Array.isArray(db.botStatus))db.botStatus={};
 function persist() { const tmp=DB_FILE+'.tmp';fs.writeFileSync(tmp,JSON.stringify(db),{mode:0o600}); fs.renameSync(tmp,DB_FILE); }
@@ -183,6 +184,81 @@ function handleReq(req,res){return (async()=>{
     return response(res,200,{token:session(u),user:slim(u),sharing:!!u.shareLocation});
   }
   const u=actor(req);
+  // Authenticated WebRTC call signaling. Media never passes through this server.
+  if(route.startsWith('/api/calls/')){
+    if(!u)return response(res,401,{error:'Please sign in first'});
+    const now=Date.now();
+    db.calls=db.calls.filter(c=>c&&c.createdAt>now-86400000);
+    for(const c of db.calls){
+      if(c.expiresAt<=now&&['ringing','connecting','active'].includes(c.status)){
+        c.status='timeout';c.updatedAt=now;
+      }
+    }
+
+    if(req.method==='POST'&&route==='/api/calls/start'){
+      if(!rate(u.id,'call-start',5,60000))return response(res,429,{error:'Too many call attempts'});
+      const to=String(b.to||''),type=String(b.type||'');
+      if(!['voice','video'].includes(type))return response(res,400,{error:'Invalid call type'});
+      if(!to||to===u.id)return response(res,400,{error:'Invalid call recipient'});
+      const peer=db.users.find(x=>x.id===to&&x.status!=='deleted'&&x.status!=='inactive');
+      if(!peer)return response(res,404,{error:'Recipient not found'});
+      const busy=db.calls.find(c=>['ringing','connecting','active'].includes(c.status)&&c.expiresAt>now&&(c.from===u.id||c.to===u.id||c.from===to||c.to===to));
+      if(busy)return response(res,409,{error:'One of the users is already in a call'});
+      const call={id:rand(16),from:u.id,to,type,status:'ringing',createdAt:now,updatedAt:now,expiresAt:now+60000,events:[]};
+      db.calls.push(call);
+      persist();
+      return response(res,201,{ok:true,call:{id:call.id,to:peer.id,type,status:call.status,createdAt:now,expiresAt:call.expiresAt}});
+    }
+
+    if(req.method==='GET'&&route==='/api/calls/poll'){
+      const since=Math.max(0,Number(url.searchParams.get('since')||0)||0);
+      const calls=db.calls.filter(c=>(c.from===u.id||c.to===u.id)&&c.createdAt>now-86400000);
+      const result=calls.map(c=>({
+        id:c.id,from:c.from,to:c.to,type:c.type,status:c.status,
+        createdAt:c.createdAt,updatedAt:c.updatedAt,expiresAt:c.expiresAt,
+        caller:c.from===u.id?null:(()=>{const x=db.users.find(v=>v.id===c.from);return x?publicProfile(x):null;})(),
+        events:c.events.filter(e=>e.at>since)
+      }));
+      return response(res,200,{calls:result,serverTime:now});
+    }
+
+    if(req.method==='POST'&&route==='/api/calls/event'){
+      if(!rate(u.id,'call-event',180,60000))return response(res,429,{error:'Too many call signaling events'});
+      const callId=String(b.callId||''),kind=String(b.event||'');
+      const call=db.calls.find(c=>c.id===callId);
+      if(!call)return response(res,404,{error:'Call not found'});
+      if(call.from!==u.id&&call.to!==u.id)return response(res,403,{error:'Not a call participant'});
+      if(!['ringing','connecting','active'].includes(call.status)||call.expiresAt<=now)
+        return response(res,409,{error:'Call is no longer active'});
+      if(!['offer','answer','ice','reject','cancel','end'].includes(kind))
+        return response(res,400,{error:'Invalid signaling event'});
+      if(kind==='offer'&&u.id!==call.from)return response(res,403,{error:'Only caller can send the offer'});
+      if(kind==='answer'&&u.id!==call.to)return response(res,403,{error:'Only recipient can answer'});
+      if(kind==='reject'&&u.id!==call.to)return response(res,403,{error:'Only recipient can reject'});
+      if(kind==='cancel'&&u.id!==call.from)return response(res,403,{error:'Only caller can cancel'});
+      let payload=b.payload===undefined?null:b.payload;
+      if(payload!==null&&(typeof payload!=='object'||Array.isArray(payload)))
+        return response(res,400,{error:'Invalid signaling payload'});
+      let payloadSize=0;
+      try{payloadSize=JSON.stringify(payload).length;}catch{return response(res,400,{error:'Invalid signaling payload'});}
+      const maxSize=kind==='offer'||kind==='answer'?120000:kind==='ice'?10000:1000;
+      if(payloadSize>maxSize)return response(res,413,{error:'Signaling payload too large'});
+      if(call.events.length>=180)return response(res,429,{error:'Call signaling event limit reached'});
+      if(kind==='offer')call.status='connecting';
+      if(kind==='answer')call.status='connecting';
+      if(kind==='reject')call.status='rejected';
+      if(kind==='cancel')call.status='cancelled';
+      if(kind==='end')call.status='ended';
+      call.updatedAt=now;
+      call.events.push({id:rand(8),from:u.id,event:kind,payload,at:now});
+      if(['reject','cancel','end'].includes(kind))call.expiresAt=now;
+      persist();
+      return response(res,201,{ok:true,status:call.status,at:now});
+    }
+    return response(res,404,{error:'Call endpoint not found'});
+  }
+
+
   if(req.method==='POST'&&route==='/api/admin/bot'){
     if(!rate(req.socket.remoteAddress||'?', 'admin',10,600000))return response(res,429,{error:'Too many admin attempts'});
     if(!admin(req))return response(res,403,{error:'Invalid server admin secret'});
